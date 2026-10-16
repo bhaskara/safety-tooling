@@ -290,8 +290,16 @@ class Prompt(HashableBaseModel):
 
     def openai_format(
         self,
+        allow_assistant_prefill: bool = False,
     ) -> list[openai.types.chat.ChatCompletionMessageParam]:
-        if self.is_last_message_assistant():
+        """The messages in OpenAI chat form.
+
+        A prompt ending in an assistant message is rejected unless ``allow_assistant_prefill`` is set:
+        vLLM-compatible servers continue that final turn when the request carries
+        ``continue_final_message=True`` (the thinking-off prefill of models whose template always
+        opens a think block), while the OpenAI API would answer it with a fresh assistant turn.
+        """
+        if self.is_last_message_assistant() and not allow_assistant_prefill:
             raise ValueError(
                 f"OpenAI chat prompts cannot end with an assistant message. Got {self.messages[-1].role}: {self.messages[-1].content}"
             )

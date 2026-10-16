@@ -224,7 +224,9 @@ class VLLMChatModel(InferenceAPIModel):
 
                     response_data = await self.run_query(
                         model_url,
-                        prompt.openai_format(),
+                        # A trailing assistant message is a prefill the server continues (vLLM's
+                        # continue_final_message); only then may the prompt end with one.
+                        prompt.openai_format(allow_assistant_prefill=bool(kwargs.get("continue_final_message"))),
                         kwargs,
                     )
                     api_duration = time.time() - api_start
