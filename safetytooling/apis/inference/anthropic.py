@@ -73,6 +73,54 @@ def strip_unsupported_sampling_kwargs(model_id: str, kwargs: dict) -> dict:
         out["thinking"] = {"type": "disabled"}
     return out
 
+
+# The two replies the API gives once a spend limit is reached (local patch). Neither clears on a retry: the usage
+# tier's monthly cap answers HTTP 429 ``rate_limit_error`` with ``error.details.error_code`` set to the code below and
+# no ``retry-after`` header (access resumes on the 1st of the next month); a limit the customer configured answers
+# HTTP 400 ``invalid_request_error`` with a message that starts with the sentence below.
+SPEND_LIMIT_ERROR_CODE = "enforced_spend_limit_reached"
+OWN_SPEND_LIMIT_SENTENCE = "You have reached your specified API usage limits"
+
+
+def _is_spend_limit_error(exc: BaseException) -> bool:
+    """Whether an SDK error reports a spend limit, i.e. a failure that no retry clears (pure; local patch).
+
+    True for an error with ``status_code`` 429 whose body carries ``error.details.error_code ==
+    "enforced_spend_limit_reached"``, and for one with ``status_code`` 400 whose error message starts with "You have
+    reached your specified API usage limits". The body may be the parsed JSON with or without the outer ``{"type":
+    "error", "error": {...}}`` wrapper; when it is not a mapping (None, raw text) the error's own text is searched
+    for the code / the sentence instead. Any other error, an ordinary 429 included, is False.
+    """
+    status = getattr(exc, "status_code", None)
+    if status not in (429, 400):
+        return False
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict):
+        return (SPEND_LIMIT_ERROR_CODE if status == 429 else OWN_SPEND_LIMIT_SENTENCE) in str(exc)
+    error = body["error"] if isinstance(body.get("error"), dict) else body
+    if status == 429:
+        details = error.get("details")
+        return isinstance(details, dict) and details.get("error_code") == SPEND_LIMIT_ERROR_CODE
+    message = error.get("message")
+    return isinstance(message, str) and message.startswith(OWN_SPEND_LIMIT_SENTENCE)
+
+
+def _batch_spend_limit_error_text(error: object) -> str | None:
+    """The serialised ``error`` of an errored Message Batch result when it reports a spend limit, else None (pure; local patch).
+
+    The shape of such a result is not documented for this case, so the check is on the serialised error
+    (``model_dump_json()`` of the SDK model, ``json.dumps`` of a mapping, else ``str``): it reports a spend limit
+    when that text contains the spend-limit error code or the customer-set limit's sentence.
+    """
+    if hasattr(error, "model_dump_json"):
+        text = error.model_dump_json()
+    elif isinstance(error, dict):
+        text = json.dumps(error, default=str)
+    else:
+        text = str(error)
+    return text if SPEND_LIMIT_ERROR_CODE in text or OWN_SPEND_LIMIT_SENTENCE in text else None
+
+
 def anthropic_client_kwargs(api_key: str | None, credentials: AccessTokenProvider | None) -> dict:
     """Constructor kwargs for ``anthropic.Anthropic`` / ``AsyncAnthropic`` from one credential (local patch).
 
@@ -154,6 +202,7 @@ class AnthropicChatModel(InferenceAPIModel):
 
         async with self.available_requests:
             error_list = []
+            last_exc: Exception | None = None
             for i in range(max_attempts):
                 try:
                     api_start = time.time()
@@ -172,6 +221,10 @@ class AnthropicChatModel(InferenceAPIModel):
                 except (TypeError, anthropic.NotFoundError) as e:
                     raise e
                 except Exception as e:
+                    if _is_spend_limit_error(e):
+                        # No attempt can succeed until access resumes, so the caller gets the SDK error at once.
+                        raise
+                    last_exc = e
                     error_info = (
                         f"Exception Type: {type(e).__name__}, Error Details: {str(e)}, Traceback: {format_exc()}"
                     )
@@ -215,7 +268,7 @@ class AnthropicChatModel(InferenceAPIModel):
                         cost=0,
                     )
             else:
-                raise RuntimeError(f"Failed to get a response from the API after {max_attempts} attempts.")
+                raise RuntimeError(f"Failed to get a response from the API after {max_attempts} attempts.") from last_exc
 
         elif len(response.content) == 0:
             # The API can return a message with no content blocks at all (seen 2026-10-01 with
@@ -437,6 +490,17 @@ class AnthropicModelBatch:
                     batch_custom_id=result.custom_id,
                     reasoning_content=reasoning_content,
                 )
+            elif result.result.type == "errored":
+                # Any other errored request stays a None response below. A spend-limit error means the rest of the
+                # batch (and any resubmission) fails for the same reason until access resumes, so it is raised with
+                # the API's error text, which carries the code / sentence callers recognise it by.
+                spend_limit_text = _batch_spend_limit_error_text(getattr(result.result, "error", None))
+                if spend_limit_text is not None:
+                    raise RuntimeError(
+                        f"Anthropic batch {batch_id}: request {result.custom_id} failed because the API spend limit "
+                        f"of the key was reached; no request will succeed until access resumes. API error: "
+                        f"{spend_limit_text}"
+                    )
 
         responses = []
         for custom_id in custom_ids:
